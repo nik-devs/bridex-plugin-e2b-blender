@@ -329,16 +329,21 @@ export default async function activate(ctx) {
   /**
    * A workspace file: artifacts/…, a skill's file (<skill>/scripts/x.py — the
    * shared library or the agent's own skills), a path in the task's checkout or
-   * the working directory, or an absolute path in the workspace. Relative paths
-   * from a task's checkout used to fail «file not found» (only artifacts and the
-   * shared skills were looked at), so agents copied inputs around by hand.
+   * the working directory, or an absolute path in the workspace or its
+   * artifacts. Relative paths from a task's checkout used to fail «file not
+   * found» (only artifacts and the shared skills were looked at), so agents
+   * copied inputs around by hand. Artifacts may live outside the workspace
+   * folder (an instance with its own artifacts root, e.g. object storage at
+   * /data/artifacts/<ws>): every artifacts path was refused there as «not a
+   * file in this workspace», though blender_pull wrote into the same place.
    */
   function workspaceFile(call, p) {
     const s = String(p);
     const ws = call.workspace;
     const wsRoot = path.join(ctx.paths.home, "workspaces", ws);
+    const artRoot = artifactsRoot(ws);
     const candidates = s.startsWith("artifacts/")
-      ? [path.join(artifactsRoot(ws), s.slice("artifacts/".length))]
+      ? [path.join(artRoot, s.slice("artifacts/".length))]
       : path.isAbsolute(s)
         ? [s]
         : [
@@ -347,10 +352,11 @@ export default async function activate(ctx) {
             ...(call.taskId ? [path.join(wsRoot, "work", String(call.taskId), s)] : []),
             path.join(ctx.paths.workspaceWorkdir(ws), s),
           ];
-    const allowed = candidates.filter((c) => inside(c, wsRoot));
+    const allowed = candidates.filter((c) => inside(c, wsRoot) || inside(c, artRoot));
     if (!allowed.length) throw new Error(`not a file in this workspace: ${s}`);
     for (const abs of allowed) if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
-    throw new Error(`file not found: ${s} (looked in ${allowed.map((c) => path.relative(wsRoot, c)).join(", ")})`);
+    const shown = (c) => (inside(c, artRoot) ? `artifacts/${path.relative(artRoot, c)}` : path.relative(wsRoot, c));
+    throw new Error(`file not found: ${s} (looked in ${allowed.map(shown).join(", ")})`);
   }
 
   async function push(box, abs, dest) {
