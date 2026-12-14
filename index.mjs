@@ -177,9 +177,16 @@ export default async function activate(ctx) {
     if (tpl.status === "error" && !retry) return;
     try {
       if (await Template.aliasExists(template, { apiKey })) {
-        tpl = { status: "ready", name: template };
-        saveTpl();
-        return;
+        // the name alone is not a template to start from: a first build that failed leaves it in the
+        // account with no build behind it — Check said «ready» and every start answered «tag 'default'
+        // does not exist» (2026-12-14). Tags unreadable (an older API): the name is trusted, as before
+        const tags = await Template.getTags(template, { apiKey }).catch(() => null);
+        if (!tags || tags.some((t) => t.tag === "default")) {
+          tpl = { status: "ready", name: template };
+          saveTpl();
+          return;
+        }
+        log.warn(`template ${template} is in this E2B account with no finished build — building it again`);
       }
       const b = await Template.buildInBackground(blenderTemplate(), template, { apiKey, cpuCount: 4, memoryMB: 8192 });
       tpl = { status: "building", name: template, templateId: b.templateId, buildId: b.buildId, startedAt: Date.now() };
@@ -308,6 +315,16 @@ export default async function activate(ctx) {
       secure: true,
       network: { allow_public_traffic: false },
       metadata: { bridex_workspace: call.workspace, bridex_agent: call.agent, bridex_task: String(call.taskId ?? "") },
+    }).catch(async (e) => {
+      // the template has no finished build (taken for ready before 0.2.8, or its build removed in the account):
+      // looked at again — built anew when it has none — and the agent told what is going on, not the raw 404
+      if (!custom && e.status === 404 && /tag '[^']+' does not exist/.test(e.message)) {
+        tpl = { status: "checking", name: template };
+        saveTpl();
+        await ensureTemplate({ retry: true });
+        throw new Error(templateNotReady() ?? e.message);
+      }
+      throw e;
     });
     const box = {
       id: s.sandboxID,
