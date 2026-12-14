@@ -121,11 +121,15 @@ export default async function activate(ctx) {
   // -- the template in this account ------------------------------------------
 
   const tplFile = path.join(stateDir, "template.json");
-  /** {status: checking|building|ready|error, name, templateId?, buildId?, startedAt?, error?, log?: string[] (the end of a failed build's log)} */
-  let tpl = { status: custom ? "ready" : "checking", name: template };
+  /** {status: checking|building|ready|error, name, account, templateId?, buildId?, startedAt?, error?, log?: string[] (the end of a failed build's log)} */
+  // which E2B account the state is about (a fingerprint of the key, never the key): another key is
+  // another account, where this template may not exist — a «ready» kept from the old one said ready
+  // after the person removed the template and changed the key (2026-12-14)
+  const account = crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 12);
+  let tpl = { status: custom ? "ready" : "checking", name: template, account };
   try {
     const saved = JSON.parse(fs.readFileSync(tplFile, "utf8"));
-    if (!custom && saved.name === template) tpl = saved;
+    if (!custom && saved.name === template && saved.account === account) tpl = saved;
   } catch {
     /* none yet */
   }
@@ -144,7 +148,7 @@ export default async function activate(ctx) {
       const st = await Template.getBuildStatus({ templateId: tpl.templateId, buildId: tpl.buildId }, { apiKey });
       if (st.status === "ready") {
         log.info(`template ${template} built in ${Math.round((Date.now() - (tpl.startedAt ?? Date.now())) / 60000)} min`);
-        tpl = { status: "ready", name: template };
+        tpl = { status: "ready", name: template, account };
       } else if (st.status === "error") {
         // «exit status 2» alone says nothing: the failed step and the end of the build's log say why
         const reason = st.reason ?? {};
@@ -172,12 +176,12 @@ export default async function activate(ctx) {
     if (custom) return;
     if (tpl.status === "ready") {
       if (!verify) return;
-      // a «ready» kept from before 0.2.9 may stand on a name with no build behind it: looked at
-      // when the plugin starts, on Check and on blender_template — built when there is none
-      const tags = await Template.getTags(template, { apiKey }).catch(() => null);
-      if (!tags || tags.some((t) => t.tag === "default")) return;
-      log.warn(`template ${template} was taken for ready with no finished build behind it — building it`);
-      tpl = { status: "checking", name: template };
+      // a kept «ready» is looked at when the plugin starts, on Check and on blender_template: the
+      // template removed in the account, or a name with no build behind it (kept before 0.2.9) — built
+      if (!(await templateBuiltHere())) {
+        log.warn(`template ${template} is not built in this E2B account (removed, or never finished) — building it`);
+        tpl = { status: "checking", name: template, account };
+      } else return;
     }
     if (tpl.status === "building") {
       if (!tplPoll) void pollBuild();
@@ -185,25 +189,18 @@ export default async function activate(ctx) {
     }
     if (tpl.status === "error" && !retry) return;
     try {
-      if (await Template.aliasExists(template, { apiKey })) {
-        // the name alone is not a template to start from: a first build that failed leaves it in the
-        // account with no build behind it — Check said «ready» and every start answered «tag 'default'
-        // does not exist» (2026-12-14). Tags unreadable (an older API): the name is trusted, as before
-        const tags = await Template.getTags(template, { apiKey }).catch(() => null);
-        if (!tags || tags.some((t) => t.tag === "default")) {
-          tpl = { status: "ready", name: template };
-          saveTpl();
-          return;
-        }
-        log.warn(`template ${template} is in this E2B account with no finished build — building it again`);
+      if (await templateBuiltHere()) {
+        tpl = { status: "ready", name: template, account };
+        saveTpl();
+        return;
       }
       const b = await Template.buildInBackground(blenderTemplate(), template, { apiKey, cpuCount: 4, memoryMB: 8192 });
-      tpl = { status: "building", name: template, templateId: b.templateId, buildId: b.buildId, startedAt: Date.now() };
+      tpl = { status: "building", name: template, account, templateId: b.templateId, buildId: b.buildId, startedAt: Date.now() };
       saveTpl();
       log.info(`building template ${template} in this E2B account (first use)`);
       tplPoll = setTimeout(pollBuild, 20_000);
     } catch (e) {
-      tpl = { status: "error", name: template, error: e.message };
+      tpl = { status: "error", name: template, account, error: e.message };
       saveTpl();
       log.warn(`template ${template}: ${e.message}`);
     }
@@ -214,6 +211,18 @@ export default async function activate(ctx) {
     if (tpl.status === "ready") return `The template ${template} is ready.`;
     const log = tpl.status === "error" && tpl.log?.length ? `\n\nThe end of the build's log:\n${tpl.log.join("\n")}` : "";
     return `${templateNotReady()}${log}`;
+  }
+
+  /**
+   * The template is in this account WITH a finished build. The name alone is not a template to
+   * start from: a first build that failed leaves it there with no build behind it — Check said
+   * «ready» and every start answered «tag 'default' does not exist» (2026-12-14). Only an answer
+   * that cannot be read (an older API, the network) trusts the name, as before.
+   */
+  async function templateBuiltHere() {
+    if (!(await Template.aliasExists(template, { apiKey }))) return false;
+    const tags = await Template.getTags(template, { apiKey }).catch((e) => (/404|not found/i.test(String(e?.message)) ? [] : null));
+    return !tags || tags.some((t) => t.tag === "default");
   }
 
   /** Why a sandbox cannot start yet, or null when the template is there. */
@@ -232,7 +241,7 @@ export default async function activate(ctx) {
     ctx.registerCheck(async () => {
       await ensureTemplate({ retry: true, verify: true });
       const why = templateNotReady();
-      return why ? { ok: false, message: why } : { ok: true, message: `template ${template} ready` };
+      return why ? { ok: false, message: why } : { ok: true, message: `template ${template} (this plugin's own, the same name in every account) is built in this E2B account and ready` };
     });
   void ensureTemplate({ verify: true });
 
@@ -328,7 +337,7 @@ export default async function activate(ctx) {
       // the template has no finished build (taken for ready before 0.2.8, or its build removed in the account):
       // looked at again — built anew when it has none — and the agent told what is going on, not the raw 404
       if (!custom && e.status === 404 && /tag '[^']+' does not exist/.test(e.message)) {
-        tpl = { status: "checking", name: template };
+        tpl = { status: "checking", name: template, account };
         saveTpl();
         await ensureTemplate({ retry: true });
         throw new Error(templateNotReady() ?? e.message);
