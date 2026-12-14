@@ -168,8 +168,17 @@ export default async function activate(ctx) {
     return ensuring;
   }
 
-  async function startTemplate({ retry = false } = {}) {
-    if (custom || tpl.status === "ready") return;
+  async function startTemplate({ retry = false, verify = false } = {}) {
+    if (custom) return;
+    if (tpl.status === "ready") {
+      if (!verify) return;
+      // a «ready» kept from before 0.2.9 may stand on a name with no build behind it: looked at
+      // when the plugin starts, on Check and on blender_template — built when there is none
+      const tags = await Template.getTags(template, { apiKey }).catch(() => null);
+      if (!tags || tags.some((t) => t.tag === "default")) return;
+      log.warn(`template ${template} was taken for ready with no finished build behind it — building it`);
+      tpl = { status: "checking", name: template };
+    }
     if (tpl.status === "building") {
       if (!tplPoll) void pollBuild();
       return;
@@ -221,11 +230,11 @@ export default async function activate(ctx) {
 
   if (typeof ctx.registerCheck === "function")
     ctx.registerCheck(async () => {
-      await ensureTemplate({ retry: true });
+      await ensureTemplate({ retry: true, verify: true });
       const why = templateNotReady();
       return why ? { ok: false, message: why } : { ok: true, message: `template ${template} ready` };
     });
-  void ensureTemplate();
+  void ensureTemplate({ verify: true });
 
   const keyOf = (call) => `${call.workspace}:${call.taskId ?? call.sessionKey ?? call.agent}`;
   const hostOf = (box, port) => `https://${port}-${box.id}.${box.domain || "e2b.app"}`;
@@ -1223,7 +1232,7 @@ export default async function activate(ctx) {
         const mins = tpl.startedAt ? (Date.now() - tpl.startedAt) / 60000 : Infinity;
         if (mins < 30) return text(`The last build started ${Math.round(mins)} min ago — a retry is possible in ${Math.ceil(30 - mins)} min. Meanwhile:\n\n${templateState()}`);
         await ensureTemplate({ retry: true });
-      }
+      } else await ensureTemplate({ verify: true });
       return text(templateState());
     },
   });
