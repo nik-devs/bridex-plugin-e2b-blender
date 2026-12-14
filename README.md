@@ -17,6 +17,7 @@ out through the plugin; the sandbox ports are private (E2B traffic token).
 | `blender_pull` | Sandbox files/folders into the task's artifacts, with provenance: a folder's contents land in `to` (subfolders kept), up to 500 files, more is reported. |
 | `blender_tool` | Any tool of the upstream MCP for Blender server (scene info, bpy API lookup, Poly Haven, Sketchfab, …). |
 | `blender_stop` | Stop now; optionally save the scene as `.blend` into artifacts first. |
+| `blender_template` | The sandbox template in your E2B account: ready, building or failed — with the end of a failed build's log; `retry=true` starts a failed build again (once in 30 min). |
 
 Before a timer stops a sandbox (idle or max life), a scene the agent built in it is saved to `artifacts/blender/<task>/autosave.blend`, and the next sandbox of the task says so; the last 15 minutes of a sandbox's life are announced in tool results.
 

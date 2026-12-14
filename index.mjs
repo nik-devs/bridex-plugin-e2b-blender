@@ -121,7 +121,7 @@ export default async function activate(ctx) {
   // -- the template in this account ------------------------------------------
 
   const tplFile = path.join(stateDir, "template.json");
-  /** {status: checking|building|ready|error, name, templateId?, buildId?, startedAt?, error?} */
+  /** {status: checking|building|ready|error, name, templateId?, buildId?, startedAt?, error?, log?: string[] (the end of a failed build's log)} */
   let tpl = { status: custom ? "ready" : "checking", name: template };
   try {
     const saved = JSON.parse(fs.readFileSync(tplFile, "utf8"));
@@ -129,7 +129,14 @@ export default async function activate(ctx) {
   } catch {
     /* none yet */
   }
-  const saveTpl = () => fs.writeFileSync(tplFile, JSON.stringify(tpl, null, 2));
+  // a template that failed to build is the plugin's problem, said where its status is read (plugins_status,
+  // Settings): it said «active» while every call failed, and an agent told a person Blender was ready (2026-12-14).
+  // Hosts before reportProblem keep the old status
+  const reportTpl = () => ctx.reportProblem?.(tpl.status === "error" ? templateNotReady() : null);
+  const saveTpl = () => {
+    fs.writeFileSync(tplFile, JSON.stringify(tpl, null, 2));
+    reportTpl();
+  };
   let tplPoll = null;
 
   async function pollBuild() {
@@ -139,8 +146,12 @@ export default async function activate(ctx) {
         log.info(`template ${template} built in ${Math.round((Date.now() - (tpl.startedAt ?? Date.now())) / 60000)} min`);
         tpl = { status: "ready", name: template };
       } else if (st.status === "error") {
-        tpl = { ...tpl, status: "error", error: st.reason?.message ?? "build failed" };
-        log.warn(`template ${template} build failed: ${tpl.error}`);
+        // «exit status 2» alone says nothing: the failed step and the end of the build's log say why
+        const reason = st.reason ?? {};
+        const entries = reason.logEntries?.length ? reason.logEntries : (st.logEntries ?? []);
+        const tail = [...new Set(entries.map((l) => String(l?.message ?? l).trim()).filter(Boolean))].slice(-15).map((l) => l.slice(0, 300));
+        tpl = { ...tpl, status: "error", error: `${reason.message ?? "build failed"}${reason.step ? ` (at step ${reason.step})` : ""}`, log: tail };
+        log.warn(`template ${template} build failed: ${tpl.error}${tail.length ? `\n${tail.join("\n")}` : " (E2B gave no build log)"}`);
       }
       saveTpl();
     } catch (e) {
@@ -182,15 +193,24 @@ export default async function activate(ctx) {
     }
   }
 
+  /** The template as the agent reads it: its state, and the end of a failed build's log. */
+  function templateState() {
+    if (tpl.status === "ready") return `The template ${template} is ready.`;
+    const log = tpl.status === "error" && tpl.log?.length ? `\n\nThe end of the build's log:\n${tpl.log.join("\n")}` : "";
+    return `${templateNotReady()}${log}`;
+  }
+
   /** Why a sandbox cannot start yet, or null when the template is there. */
   function templateNotReady() {
     if (tpl.status === "ready") return null;
     if (tpl.status === "error")
-      return `The Blender sandbox template could not be built in this instance's E2B account: ${tpl.error}. A person can retry with Check in Settings → Plugins → e2b-blender.`;
+      return `The Blender sandbox template could not be built in this instance's E2B account: ${tpl.error}. blender_template shows the end of the build's log and can start it again (retry=true); a person can retry with Check in Settings → Plugins → e2b-blender.`;
     if (tpl.status === "checking") return "The Blender sandbox template is being checked in this instance's E2B account — try again in a minute.";
     const mins = tpl.startedAt ? Math.round((Date.now() - tpl.startedAt) / 60000) : 0;
     return `The Blender sandbox template is being built in this instance's E2B account — first use only, usually 5–10 min${mins ? ` (started ${mins} min ago)` : ""}. Set remind_me for 10 minutes and continue then; nothing is lost.`;
   }
+
+  reportTpl();
 
   if (typeof ctx.registerCheck === "function")
     ctx.registerCheck(async () => {
@@ -1172,6 +1192,22 @@ export default async function activate(ctx) {
       } catch (e) {
         return fail(e);
       }
+    },
+  });
+
+  register({
+    name: "blender_template",
+    description:
+      "The Blender sandbox template in this instance's E2B account — every sandbox starts from it: ready, being built (first use, 5–10 min), or failed — with the end of the failed build's log. retry=true starts a failed build again, at most once in 30 min: read the log first — a cause that does not pass by itself (the account's limits, a broken step) fails the same way, and then it is a person's to fix.",
+    schema: { retry: z.boolean().optional().describe("start the build again after a failure") },
+    async handler(args) {
+      if (custom) return text(`The template ${template} is set in this plugin's settings — built outside the plugin, there is nothing to build here.`);
+      if (args.retry && tpl.status === "error") {
+        const mins = tpl.startedAt ? (Date.now() - tpl.startedAt) / 60000 : Infinity;
+        if (mins < 30) return text(`The last build started ${Math.round(mins)} min ago — a retry is possible in ${Math.ceil(30 - mins)} min. Meanwhile:\n\n${templateState()}`);
+        await ensureTemplate({ retry: true });
+      }
+      return text(templateState());
     },
   });
 
