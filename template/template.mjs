@@ -27,9 +27,14 @@ export function blenderTemplate() {
       "libxkbcommon-x11-0", "libsm6", "libice6", "libgl1", "libegl1", "libglib2.0-0",
       "libwayland-client0", "libwayland-cursor0", "libwayland-egl1", "libdecor-0-0",
     ])
+    // download.blender.org answers the E2B builder 403 (two accounts, 2026-12-13 and -14) while it
+    // serves everyone else: its mirrors in turn, a browser's User-Agent, retries — and the archive
+    // checked before it is unpacked (a 403 page piped into tar read as «exit status 2»)
     .runCmd(
-      `curl -fsSL https://download.blender.org/release/Blender${BLENDER.split(".").slice(0, 2).join(".")}/blender-${BLENDER}-linux-x64.tar.xz` +
-        " | tar -xJ -C /opt && mv /opt/blender-*-linux-x64 /opt/blender",
+      `f=blender-${BLENDER}-linux-x64.tar.xz; d=Blender${BLENDER.split(".").slice(0, 2).join(".")}; ` +
+        "for m in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release https://ftp.nluug.nl/pub/graphics/blender/release https://mirror.clarkson.edu/blender/release https://mirrors.dotsrc.org/blender/blender-release; do " +
+        'curl -fsSL --retry 3 --retry-delay 5 -A "Mozilla/5.0 (X11; Linux x86_64)" -o /tmp/$f "$m/$d/$f" && xz -t /tmp/$f && break; echo "no $f from $m"; rm -f /tmp/$f; done; ' +
+        "test -s /tmp/$f && tar -xJf /tmp/$f -C /opt && rm /tmp/$f && mv /opt/blender-*-linux-x64 /opt/blender",
     )
     .runCmd(`python3 -m venv /opt/bmcp/venv && /opt/bmcp/venv/bin/pip install --no-cache-dir mcp-for-blender==${MCP_FOR_BLENDER}`)
     .copy("headless.py", "/opt/bmcp/headless.py")
