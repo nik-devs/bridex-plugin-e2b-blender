@@ -214,15 +214,23 @@ export default async function activate(ctx) {
   }
 
   /**
-   * The template is in this account WITH a finished build. The name alone is not a template to
-   * start from: a first build that failed leaves it there with no build behind it — Check said
-   * «ready» and every start answered «tag 'default' does not exist» (2026-12-14). Only an answer
-   * that cannot be read (an older API, the network) trusts the name, as before.
+   * The template is in this account WITH a finished build: its entry says so (buildStatus ready).
+   * The name alone is not a template to start from — a first build that failed leaves it there —
+   * and nor is the «default» tag: E2B puts it on a failed build too (2026-12-14: Check said ready,
+   * every start answered «tag 'default' does not exist», then a tag stood on an error build). Only a
+   * list that cannot be read (the network, an older API) trusts the name, as before; a refused key
+   * is an error the caller reports.
    */
   async function templateBuiltHere() {
-    if (!(await Template.aliasExists(template, { apiKey }))) return false;
-    const tags = await Template.getTags(template, { apiKey }).catch((e) => (/404|not found/i.test(String(e?.message)) ? [] : null));
-    return !tags || tags.some((t) => t.tag === "default");
+    let list;
+    try {
+      list = await e2b("GET", "/templates");
+    } catch (e) {
+      if (e.status === 401 || e.status === 403) throw e;
+      return Template.aliasExists(template, { apiKey });
+    }
+    const entry = (Array.isArray(list) ? list : []).find((t) => [...(t.aliases ?? []), ...(t.names ?? [])].some((n) => n === template || String(n).endsWith(`/${template}`)));
+    return Boolean(entry) && entry.buildStatus === "ready";
   }
 
   /** Why a sandbox cannot start yet, or null when the template is there. */
